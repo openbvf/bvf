@@ -8,7 +8,7 @@ use rand::RngCore;
 use std::io::Cursor;
 use std::io::{Seek, SeekFrom};
 
-fn e2e(plaintext: &mut [u8]) {
+fn keygen_encrypt_hi(plaintext: &mut [u8]) -> (Vec<u8>, Cursor<Vec<u8>>) {
     let kp = Keypair::generate().expect("generate bomb");
     let passphrase = Locked::new("hi".to_string()).unwrap();
     let key = kp
@@ -21,18 +21,37 @@ fn e2e(plaintext: &mut [u8]) {
     encrypter
         .encrypt(&mut source, &mut target)
         .expect("Encryption failed");
+    (key, target)
+}
 
+fn e2e(plaintext: &mut [u8]) -> Vec<u8> {
+    let (key, mut ciphertext) = keygen_encrypt_hi(plaintext);
     let passphrase = Locked::new("hi".to_string()).unwrap();
     let decrypter = Decrypter::new(&key, passphrase).expect("decrypter bomb");
     let mut back_again = Cursor::new(vec![]);
-
-    target.seek(SeekFrom::Start(0)).expect("seek bomb");
+    ciphertext.seek(SeekFrom::Start(0)).expect("seek bomb");
     decrypter
-        .decrypt(&mut target, &mut back_again)
+        .decrypt(&mut ciphertext, &mut back_again)
         .expect("Decryption failed");
-    let orig = source.into_inner();
-    let endup = back_again.into_inner();
-    assert_eq!(orig, &endup);
+    back_again.into_inner()
+}
+
+fn new_passphrase(plaintext: &mut [u8]) -> Vec<u8> {
+    let (key, mut ciphertext) = keygen_encrypt_hi(plaintext);
+    let passphrase = Locked::new("hi".to_string()).unwrap();
+    let decrypter = Decrypter::new(&key, passphrase).expect("decrypter bomb");
+    let passphrase = Locked::new("bye".to_string()).unwrap();
+    let new_key = decrypter
+        .export_encrypted_private_key(passphrase)
+        .expect("export bomb");
+    let passphrase = Locked::new("bye".to_string()).unwrap();
+    let new_decrypter = Decrypter::new(&new_key, passphrase).expect("new decrypter bomb");
+    ciphertext.seek(SeekFrom::Start(0)).expect("seek bomb");
+    let mut np_back_again = Cursor::new(vec![]);
+    new_decrypter
+        .decrypt(&mut ciphertext, &mut np_back_again)
+        .expect("Decryption failed");
+    np_back_again.into_inner()
 }
 
 #[test]
@@ -40,13 +59,24 @@ fn roundtrip_multichunk() {
     let mut plaintext = vec![0u8; CHUNK_SIZE * 3 * 1024];
     let mut rng = rand::rng();
     rng.fill_bytes(&mut plaintext);
-    e2e(&mut plaintext);
+    let endup = e2e(&mut plaintext);
+    assert_eq!(&plaintext, &endup);
+}
+
+#[test]
+fn roundtrip_new_passphrase() {
+    let mut plaintext = vec![0u8; CHUNK_SIZE / 5];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut plaintext);
+    let endup = new_passphrase(&mut plaintext);
+    assert_eq!(&plaintext, &endup);
 }
 
 #[test]
 fn roundtrip_empty() {
     let mut plaintext = vec![0u8; 0];
-    e2e(&mut plaintext);
+    let endup = e2e(&mut plaintext);
+    assert_eq!(&plaintext, &endup);
 }
 
 #[test]

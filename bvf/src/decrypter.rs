@@ -5,6 +5,7 @@ use crate::errors::BvfError;
 use crate::io::read_exact_or_less;
 use crate::key_manager::KeyManager;
 use crate::locked::Locked;
+use crate::private_key_store;
 use hpke::aead::ExportOnlyAead;
 use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
@@ -187,6 +188,22 @@ impl Decrypter {
                 }
             }
         }
+    }
+
+    /// Re-encrypts the underlying private key under a new `passphrase`.
+    ///
+    /// Used to change the passphrase protecting a stored key: the key is
+    /// decrypted with the old passphrase when the [`Decrypter`] is created,
+    /// then re-encrypted here with the new one under a fresh salt and nonce.
+    ///
+    /// # Errors
+    /// Returns [`BvfError::EncryptionFailed`] if key derivation or encryption fails.
+    /// Returns [`BvfError::MemoryLockFailed`] if `mlock` fails.
+    pub fn export_encrypted_private_key(
+        &self,
+        passphrase: Locked<String>,
+    ) -> Result<Vec<u8>, BvfError> {
+        private_key_store::export(&self.key_manager.private_key, passphrase)
     }
 }
 

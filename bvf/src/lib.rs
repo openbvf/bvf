@@ -81,7 +81,7 @@ mod io;
 mod key_manager;
 pub mod keypair;
 pub mod locked;
-mod private_key_format;
+mod private_key_store;
 mod public_key_format;
 
 pub use decrypter::Decrypter;

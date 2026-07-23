@@ -9,6 +9,7 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
+use tempfile::NamedTempFile;
 
 #[derive(Parser)]
 #[command(
@@ -54,6 +55,15 @@ enum Command {
             help = "Output directory for keys (default: $BVF_KEY_DIR or ~/.bvf/)"
         )]
         output: Option<PathBuf>,
+    },
+    /// Change the passphrase protecting the private key
+    Passphrase {
+        #[arg(
+            short,
+            long,
+            help = "Encrypted private key file (default: $BVF_KEY_DIR/private.key.enc or ~/.bvf/private.key.enc)"
+        )]
+        key: Option<PathBuf>,
     },
     /// Encrypt one or more files
     Encrypt {
@@ -161,6 +171,26 @@ fn prompt_passphrase(prompt: &str) -> String {
         eprintln!("Error: {e}");
         process::exit(1);
     })
+}
+
+fn set_passphrase() -> String {
+    eprintln!(
+        "Tip: a passphrase of 3+ unrelated words works well (e.g. \"lamp tiger notebook\")"
+    );
+    let passphrase = prompt_passphrase("Enter new passphrase: ");
+    if passphrase.is_empty() {
+        eprintln!("Error: Passphrase cannot be empty");
+        process::exit(1);
+    }
+    if passphrase.len() < 12 {
+        eprintln!("Warning: Passphrase is weak (< 12 characters)");
+    }
+    let confirm = prompt_passphrase("Confirm passphrase: ");
+    if passphrase != confirm {
+        eprintln!("Error: Passphrases do not match");
+        process::exit(1);
+    }
+    passphrase
 }
 
 fn get_passphrase(prompt: &str) -> String {
@@ -369,29 +399,6 @@ fn cmd_keygen(output: &PathBuf, verbose: bool) {
         }
     }
 
-    let from_env = std::env::var("BVF_PASSPHRASE").is_ok();
-    if !from_env {
-        eprintln!(
-            "Tip: a passphrase of 3+ unrelated words works well (e.g. \"lamp tiger notebook\")"
-        );
-    }
-    let passphrase = get_passphrase("Enter passphrase: ");
-
-    if !from_env {
-        if passphrase.is_empty() {
-            eprintln!("Error: Passphrase cannot be empty");
-            process::exit(1);
-        }
-        if passphrase.len() < 12 {
-            eprintln!("Warning: Passphrase is weak (< 12 characters)");
-        }
-        let confirm = prompt_passphrase("Confirm passphrase: ");
-        if passphrase != confirm {
-            eprintln!("Error: Passphrases do not match");
-            process::exit(1);
-        }
-    }
-
     if verbose {
         eprintln!("Generating X25519 keypair...");
     }
@@ -400,10 +407,16 @@ fn cmd_keygen(output: &PathBuf, verbose: bool) {
         process::exit(1);
     });
 
+    let passphrase = if let Ok(p) = std::env::var("BVF_PASSPHRASE") {
+        p
+    } else {
+        set_passphrase()
+    };
     let passphrase = Locked::new(passphrase).unwrap_or_else(|e| {
         eprintln!("Error: {e}");
         process::exit(1);
     });
+
     let encrypted = keypair
         .export_encrypted_private_key(passphrase)
         .unwrap_or_else(|e| {
@@ -437,6 +450,98 @@ fn cmd_keygen(output: &PathBuf, verbose: bool) {
     eprintln!("Keys generated successfully:");
     eprintln!("  Private key: {}", private_path.display());
     eprintln!("  Public key:  {}", public_path.display());
+}
+
+fn cmd_passphrase(key: &PathBuf) {
+    check_private_key_permissions(key);
+    let key_data = fs::read(key).unwrap_or_else(|e| {
+        eprintln!("Error: {}: {e}", key.display());
+        process::exit(1);
+    });
+
+    let passphrase = get_passphrase("Enter passphrase: ");
+    let passphrase = Locked::new(passphrase).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        process::exit(1);
+    });
+    let decrypter = Decrypter::new(&key_data, passphrase).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        process::exit(1);
+    });
+
+    let new_passphrase = set_passphrase();
+    let new_passphrase = Locked::new(new_passphrase).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        process::exit(1);
+    });
+    let new_key = decrypter
+        .export_encrypted_private_key(new_passphrase)
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            process::exit(1);
+        });
+
+    let key_canonicalized = key.canonicalize().unwrap_or_else(|e| {
+        eprintln!("Error canonicalizing key file: {e}");
+        process::exit(1);
+    });
+
+    let Some(key_dir) = key_canonicalized.parent() else {
+        eprintln!("Error getting canonicalized key path");
+        process::exit(1);
+    };
+
+    let mut file = NamedTempFile::new_in(key_dir).unwrap_or_else(|e| {
+        eprintln!("Error setting temp file: {e}");
+        process::exit(1);
+    });
+
+    file.write_all(&new_key).unwrap_or_else(|e| {
+        eprintln!("Error saving temp file: {e}");
+        process::exit(1);
+    });
+
+    file.flush().unwrap_or_else(|e| {
+        eprintln!("Error flushing temp file: {e}");
+        process::exit(1);
+    });
+
+    file.as_file().sync_all().unwrap_or_else(|e| {
+        eprintln!("Error syncing temp file to disk: {e}");
+        process::exit(1);
+    });
+
+    file.persist(&key_canonicalized).unwrap_or_else(|e| {
+        eprintln!("Error moving tempfile into place: {e}");
+        process::exit(1);
+    });
+
+    fs::set_permissions(&key_canonicalized, fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| {
+            eprintln!(
+                concat!(
+                    "Error: key rotated but failed to set permissions on {}: ",
+                    "{e}\nRun: chmod 600 {}"
+                ),
+                key_canonicalized.display(),
+                key_canonicalized.display(),
+                e = e
+            );
+            process::exit(1);
+        });
+
+    let dir = fs::File::open(key_dir).unwrap_or_else(|e| {
+        eprintln!("Error opening dir for sync, but file in place: {e}");
+        process::exit(1);
+    });
+
+    dir.sync_all().unwrap_or_else(|e| {
+        eprintln!("Error syncing directory to disk, but file in place: {e}");
+        process::exit(1);
+    });
+
+    eprintln!();
+    eprintln!("Private key reencrypted successfully");
 }
 
 fn cmd_encrypt(files: &FileArgs, verbose: bool) {
@@ -653,6 +758,10 @@ fn main() {
         Command::Keygen { output } => {
             let output = output.clone().unwrap_or_else(resolve_key_dir);
             cmd_keygen(&output, cli.verbose);
+        }
+        Command::Passphrase { key } => {
+            let key = resolve_key(key.as_ref(), false);
+            cmd_passphrase(&key);
         }
         Command::Encrypt { files } => cmd_encrypt(files, cli.verbose),
         Command::Decrypt {

@@ -1,6 +1,6 @@
 use crate::errors::BvfError;
 use crate::locked::Locked;
-use crate::private_key_format;
+use crate::private_key_store;
 use crate::public_key_format;
 use libsodium_rs::crypto_pwhash;
 use libsodium_rs::crypto_scalarmult::curve25519;
@@ -30,7 +30,7 @@ impl KeyManager {
         passphrase: Locked<String>,
     ) -> Result<KeyManager, BvfError> {
         ensure_init().expect("Failed to initialize libsodium");
-        let private_key = private_key_format::validate(encrypted_private_key)?;
+        let private_key = private_key_store::validate(encrypted_private_key)?;
 
         let symmetric_key = Locked::new(
             crypto_pwhash::pwhash(

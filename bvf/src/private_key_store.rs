@@ -1,8 +1,11 @@
 use crate::errors::BvfError;
+use crate::locked::Locked;
 use base64::prelude::*;
 use libsodium_rs::crypto_pwhash;
 use libsodium_rs::crypto_secretbox;
+use libsodium_rs::random;
 use serde::Deserialize;
+use serde_json::json;
 
 pub struct PrivateKey {
     pub salt: Vec<u8>,
@@ -15,6 +18,45 @@ struct PrivateKeyB64 {
     salt: String,
     nonce: String,
     ct: String,
+}
+
+/// Encrypts the private key for storage using Argon2id + XSalsa20-Poly1305.
+///
+/// # Errors
+/// Returns [`BvfError::EncryptionFailed`] if key derivation or encryption fails.
+/// Returns [`BvfError::MemoryLockFailed`] if `mlock` fails.
+#[allow(clippy::needless_pass_by_value)] // passphrase consumed to prevent reuse
+pub(crate) fn export(
+    private_key: &Locked<Vec<u8>>,
+    passphrase: Locked<String>,
+) -> Result<Vec<u8>, BvfError> {
+    let mut salt = [0u8; crypto_pwhash::SALTBYTES];
+    random::fill_bytes(&mut salt);
+
+    let key = Locked::new(
+        crypto_pwhash::pwhash(
+            crypto_secretbox::KEYBYTES,
+            passphrase.as_bytes(),
+            &salt,
+            crypto_pwhash::OPSLIMIT_SENSITIVE,
+            crypto_pwhash::MEMLIMIT_SENSITIVE,
+            crypto_pwhash::ALG_DEFAULT,
+        )
+        .map_err(|_| BvfError::EncryptionFailed)?,
+    )?;
+
+    let nonce = crypto_secretbox::Nonce::generate();
+    let key = crypto_secretbox::Key::from_bytes(&key)
+        .map_err(|_| BvfError::EncryptionFailed)?;
+    let ciphertext = crypto_secretbox::seal(private_key, &nonce, &key);
+
+    let data = json!({
+        "salt": BASE64_STANDARD.encode(salt),
+        "nonce": BASE64_STANDARD.encode(nonce),
+        "ct": BASE64_STANDARD.encode(ciphertext)
+    });
+
+    Ok(data.to_string().into())
 }
 
 pub(crate) fn validate(data: &[u8]) -> Result<PrivateKey, BvfError> {
